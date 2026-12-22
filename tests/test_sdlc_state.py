@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 from helpers import (BRIEF, BUILD, CASES, DESIGN, PROMPT, REPORT, REQS, TASKS, ProjectCase, sdlc_state,
                      walk_to)
@@ -87,6 +88,168 @@ class HumanOnlyApproval(ProjectCase):
         with open(path, "w") as f:
             json.dump(tok, f)
         self.run_state("approve", "discovery", "--by", "Ana", ok=False)
+
+
+class SubmittedApprovals(ProjectCase):
+    def setUp(self):
+        super().setUp()
+        self.init_project("--type", "bugfix")
+        self.path = self.write(*REQS)
+
+    def submit(self, *args):
+        return self.run_state("set-status", "requirements", "in_review", *args)
+
+    def assert_approval_refused(self, message, *args):
+        before = self.state()
+        self.hook(PROMPT, {"prompt": "/sdlc-core:approve requirements"})
+        result = self.run_state("approve", "requirements", "--by", "Ana", *args, ok=False)
+        self.assertIn(message, result.stderr)
+        self.assertIn("resubmit", result.stderr.lower())
+        self.assertEqual(self.state(), before)
+
+    def test_valid_edit_requires_resubmission(self):
+        self.submit("--artifact", self.path)
+        self.write(self.path, REQS[1].replace("pause billing", "pause recurring billing"))
+        self.assert_approval_refused(self.path)
+        self.submit()
+        self.human_approves("requirements")
+        self.run_state("verify")
+        self.assertEqual(json.loads(self.run_state("next", "--json").stdout)["phase"], "build")
+
+    def test_explicit_artifact_list_still_covers_required_artifact(self):
+        extra = self.write("docs/notes.md", "# Review notes\n")
+        self.submit("--artifact", extra)
+        os.remove(os.path.join(self.dir, self.path))
+        self.assert_approval_refused(self.path)
+
+    def test_editing_declared_artifact_requires_resubmission(self):
+        extra = self.write("docs/notes.md", "# Review notes\n")
+        self.submit("--artifact", extra)
+        self.write(extra, "# Revised review notes\n")
+        self.assert_approval_refused(extra)
+
+    def test_crlf_only_edit_keeps_submission_valid(self):
+        path = os.path.join(self.dir, self.path)
+        with open(path, "wb") as f:
+            f.write(REQS[1].encode("utf-8"))
+        self.submit()
+        with open(path, "wb") as f:
+            f.write(REQS[1].replace("\n", "\r\n").encode("utf-8"))
+        self.human_approves("requirements")
+
+    def test_force_submission_can_approve_unchanged_missing_artifact(self):
+        extra = "docs/deferred.md"
+        self.submit("--artifact", extra, "--force-reason", "Deferred attachment")
+        self.human_approves("requirements", "--accept-open-issues")
+        self.run_state("verify")
+
+    def test_adding_missing_artifact_after_force_submission_requires_resubmission(self):
+        extra = "docs/deferred.md"
+        self.submit("--artifact", extra, "--force-reason", "Deferred attachment")
+        self.write(extra, "# Deferred attachment\n")
+        self.assert_approval_refused(extra, "--accept-open-issues")
+
+    def test_legacy_pending_review_requires_resubmission(self):
+        self.submit()
+        state = self.state()
+        phase = state["features"][state["active_feature"]]["phases"]["requirements"]
+        phase.pop("submitted_artifact_hashes", None)
+        sdlc_state.save(self.dir, state)
+        self.assert_approval_refused("submission snapshot")
+        self.submit()
+        self.human_approves("requirements")
+
+
+class ArtifactBoundaries(ProjectCase):
+    def setUp(self):
+        super().setUp()
+        self.init_project("--type", "bugfix")
+        self.path = self.write(*REQS)
+
+    def submit(self, artifact, *options, ok=True):
+        return self.run_state("set-status", "requirements", "in_review",
+                              "--artifact", artifact, *options, ok=ok)
+
+    def test_in_project_directory_and_windows_separators(self):
+        self.write("docs/evidence/check.md", "Passing verification\n")
+        self.submit("docs\\evidence/")
+        self.human_approves("requirements")
+        self.run_state("verify")
+
+    def test_boundary_rejection_never_opens_artifact(self):
+        for artifact in ("../outside-fixture.md", "/outside-fixture.md", "C:outside-fixture.md",
+                         "docs/../requirements.md"):
+            with self.subTest(artifact=artifact), patch("builtins.open") as read:
+                with self.assertRaises(sdlc_state.ArtifactBoundaryError):
+                    sdlc_state.hash_path(self.dir, artifact)
+                with self.assertRaises(sdlc_state.ArtifactBoundaryError):
+                    sdlc_state.read_artifact_text(self.dir, artifact)
+                read.assert_not_called()
+
+    def test_force_submission_preserves_project_boundary_and_state(self):
+        state = self.state()
+        result = self.submit("../outside-fixture.md", "--force-reason", "Test exception", ok=False)
+        self.assertIn("inside the project", result.stderr)
+        self.assertEqual(self.state(), state)
+
+    def test_stored_outside_path_marks_approval_stale_without_changing_state(self):
+        self.submit(self.path)
+        self.human_approves("requirements")
+        state = self.state()
+        phase = state["features"][state["active_feature"]]["phases"]["requirements"]
+        phase["artifact_hashes"]["../outside-fixture.md"] = "missing"
+        sdlc_state.save(self.dir, state)
+        before = self.state()
+        result = self.run_state("verify", "--json", ok=False)
+        self.assertEqual(json.loads(result.stdout)["stale"], {"requirements": ["../outside-fixture.md"]})
+        self.assertIn("approved (STALE)", self.run_state("status").stdout)
+        self.assertEqual(self.state(), before)
+
+    def test_approval_refuses_stored_unsafe_path_even_with_issue_acceptance(self):
+        self.submit(self.path)
+        state = self.state()
+        phase = state["features"][state["active_feature"]]["phases"]["requirements"]
+        phase["submitted_artifact_hashes"]["../outside-fixture.md"] = "missing"
+        sdlc_state.save(self.dir, state)
+        before = self.state()
+        self.hook(PROMPT, {"prompt": "/sdlc-core:approve requirements"})
+        result = self.run_state("approve", "requirements", "--by", "Ana",
+                                "--accept-open-issues", ok=False)
+        self.assertIn("../outside-fixture.md", result.stderr)
+        self.assertEqual(self.state(), before)
+
+    def test_directory_rejects_outside_link_before_traversal(self):
+        directory = os.path.join(self.dir, "docs", "evidence")
+        os.mkdir(directory)
+        # The link target is deliberately absent. No external content is needed.
+        target = os.path.join(self.dir, "..", os.path.basename(self.dir) + "-unused")
+        try:
+            os.symlink(target, os.path.join(directory, "linked"), target_is_directory=True)
+        except (NotImplementedError, OSError):
+            self.skipTest("Creating directory links is unavailable")
+        with patch("builtins.open") as read:
+            with self.assertRaises(sdlc_state.ArtifactBoundaryError):
+                sdlc_state.hash_path(self.dir, "docs/evidence/")
+            read.assert_not_called()
+
+    def test_directory_validates_child_before_walk_advances(self):
+        directory = os.path.join(self.dir, "docs", "evidence")
+        os.mkdir(directory)
+        original = sdlc_state.artifact_path
+
+        def resolve_fixture(root, rel):
+            if rel.endswith("linked"):
+                raise sdlc_state.ArtifactBoundaryError("outside fixture")
+            return original(root, rel)
+
+        def walk_fixture(path):
+            yield str(path), ["linked"], []
+            self.fail("walk advanced before checking the directory entry")
+
+        with patch.object(sdlc_state, "artifact_path", side_effect=resolve_fixture), \
+                patch.object(sdlc_state.os, "walk", side_effect=walk_fixture):
+            with self.assertRaisesRegex(sdlc_state.ArtifactBoundaryError, "outside fixture"):
+                sdlc_state.hash_path(self.dir, "docs/evidence/")
 
 
 class StaleApprovals(ProjectCase):

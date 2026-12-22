@@ -43,17 +43,24 @@ Only the Python standard library is used.
 import argparse
 import copy
 import datetime as _dt
+import errno
 import fnmatch
 import hashlib
 import json
+import ntpath
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager, suppress
+from pathlib import Path, PureWindowsPath
 
 STATE_DIR = ".sdlc"
 STATE_FILE = "state.json"
+STATE_LOCK = "state.lock"
+STATE_LOCK_TIMEOUT = 15
 TOKEN_FILE = "approval-token.json"
 TOKEN_TTL_SECONDS = 30 * 60
 SCHEMA_VERSION = 2
@@ -358,6 +365,7 @@ def migrate(state):
         for h in state.get("history", []):
             h.setdefault("feature", slug)
         state["schema_version"] = SCHEMA_VERSION
+    state.setdefault("revision", 0)
     state["settings"] = merged_settings(state.get("settings"))
     for feat in state.get("features", {}).values():
         for pid in feat["lane"]:
@@ -374,23 +382,96 @@ def read_state(root):
         return None
 
 
-def load(root=None):
-    root = root or find_root()
+def require_project_root():
+    root = find_root()
     if not root:
         die("No Agentic SDLC project found (no .sdlc/state.json here or in any parent). "
             "Run the init skill first: /sdlc-core:init \"<Project Name>\"")
+    return root
+
+
+def load(root=None):
+    root = root or require_project_root()
     with open(state_path(root), encoding="utf-8") as f:
         return root, migrate(json.load(f))
 
 
-def save(root, state):
-    state["updated"] = now()
+class StateConflict(RuntimeError):
+    """A write cannot proceed against the state that the caller read."""
+
+
+@contextmanager
+def project_lock(root):
+    """One local process at a time may commit to this project's state."""
+    lock_path = os.path.join(root, STATE_DIR, STATE_LOCK)
+    if os.name == "nt":
+        import msvcrt
+    else:
+        import fcntl
+
+    # Keep the lock file in place. Closing the handle releases the OS lock.
+    with open(lock_path, "a+b") as lock:
+        deadline = time.monotonic() + STATE_LOCK_TIMEOUT
+        while True:
+            try:
+                if os.name == "nt":
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise StateConflict("Project state is busy. Retry the command.") from exc
+                time.sleep(0.05)
+        yield
+
+
+def replace_state_file(tmp, path):
+    # A Windows reader may briefly hold the destination without delete sharing.
+    deadline = time.monotonic() + 1
+    while True:
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (32, 33) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.025)
+
+
+def write_state_locked(root, state):
+    """Publish one new revision. Caller must hold the project lock."""
     path = state_path(root)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
+    updated = now()
+    revision = state.get("revision", 0) + 1
+    snapshot = dict(state, updated=updated, revision=revision)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                         dir=os.path.dirname(path), prefix=".state-", suffix=".tmp") as f:
+            tmp = f.name
+            json.dump(snapshot, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        replace_state_file(tmp, path)
+    finally:
+        if tmp is not None:
+            with suppress(OSError):
+                os.unlink(tmp)
+    state.update(updated=updated, revision=revision)
+
+
+def save(root, state):
+    """Commit a decision prepared outside the lock if its revision still matches."""
+    with project_lock(root):
+        _, current = load(root)
+        if current["revision"] != state.get("revision", 0):
+            raise StateConflict("Project state changed. Review the latest state and retry.")
+        write_state_locked(root, state)
 
 
 def git_identity(root):
@@ -478,7 +559,10 @@ def docs_path(feat, rel):
 def phase_artifacts(feat, pid):
     """Project-relative paths of the phase's expected artifacts."""
     p = phase_def(pid)
-    return [docs_path(feat, a) for a in p["artifacts"]] + list(p.get("root_artifacts", []))
+    paths = [docs_path(feat, a) for a in p["artifacts"]] + list(p.get("root_artifacts", []))
+    if feat.get("type") == "adopt" and pid == "design":
+        paths.extend((LIVING_SPEC, SYSTEM_ARCHITECTURE))
+    return paths
 
 
 # --- matching (shared with the gate hook) -----------------------------------
@@ -504,7 +588,38 @@ def is_test(rel, settings):
 
 
 # --- hashing (stale-approval detection) --------------------------------------
-def hash_path(path):
+class ArtifactBoundaryError(ValueError):
+    """An artifact path cannot safely be resolved inside the project."""
+
+
+def reserved_windows_name(part):
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(part)
+    return PureWindowsPath(part).is_reserved()
+
+
+def artifact_path(root, rel):
+    normalized = rel.replace("\\", "/")
+    parts = normalized.split("/")
+    message = f"Artifact {rel!r} must resolve from a relative path inside the project."
+    if not normalized or normalized.startswith("/") or ntpath.splitdrive(normalized)[0] or ".." in parts:
+        raise ArtifactBoundaryError(message)
+    if os.name == "nt" and any(
+        part.rstrip(" .") != part or ":" in part or reserved_windows_name(part)
+        for part in parts if part and part != "."
+    ):
+        raise ArtifactBoundaryError(message)
+    try:
+        base = Path(root).resolve()
+        target = (base / normalized).resolve()
+        target.relative_to(base)
+    except (OSError, RuntimeError, ValueError):
+        raise ArtifactBoundaryError(message) from None
+    return target
+
+
+def hash_path(root, rel):
+    path = artifact_path(root, rel)
     if os.path.isfile(path):
         with open(path, "rb") as f:
             return hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest()
@@ -512,17 +627,32 @@ def hash_path(path):
         h = hashlib.sha256()
         for dirpath, dirnames, filenames in os.walk(path):
             dirnames.sort()
+            for dirname in dirnames:
+                child = os.path.relpath(os.path.join(dirpath, dirname), path)
+                artifact_path(root, os.path.join(rel, child))
             for fn in sorted(filenames):
                 fp = os.path.join(dirpath, fn)
-                h.update(os.path.relpath(fp, path).replace("\\", "/").encode())
-                h.update(hash_path(fp).encode())
+                child = os.path.relpath(fp, path)
+                h.update(child.replace("\\", "/").encode())
+                h.update(hash_path(root, os.path.join(rel, child)).encode())
         return h.hexdigest()
     return "missing"
 
 
+def changed_artifacts(root, artifact_hashes):
+    changed = []
+    for path, digest in artifact_hashes.items():
+        try:
+            if hash_path(root, path) == digest:
+                continue
+        except ArtifactBoundaryError:
+            pass
+        changed.append(path)
+    return changed
+
+
 def stale_artifacts(root, ph):
-    return [a for a, digest in (ph.get("artifact_hashes") or {}).items()
-            if hash_path(os.path.join(root, a)) != digest]
+    return changed_artifacts(root, ph.get("artifact_hashes") or {})
 
 
 # --- human-intent tokens -----------------------------------------------------
@@ -582,7 +712,8 @@ def ids_in(text, kind):
     return [norm_id(kind, m) for m in ID_RE[kind].finditer(text)]
 
 
-def read_text(path):
+def read_artifact_text(root, rel):
+    path = artifact_path(root, rel)
     try:
         with open(path, encoding="utf-8") as f:
             return f.read()
@@ -620,7 +751,7 @@ def table_rows(text):
 def trace(root, feat):
     """Build the US -> AC -> T -> TC -> result matrix and list orphans."""
     def doc(rel):
-        return read_text(os.path.join(root, docs_path(feat, rel)))
+        return read_artifact_text(root, docs_path(feat, rel))
 
     req, tasks = doc("02-requirements/requirements.md"), doc("04-planning/tasks.md")
     cases, report = doc("06-qa/test-cases.md"), doc("06-qa/test-report.md")
@@ -751,23 +882,20 @@ PHASE_HEADING_CHECKS = {
 
 def exit_check_failures(root, feat, pid, extra_artifacts=()):
     fails = []
-    for a in phase_artifacts(feat, pid) + [a for a in extra_artifacts]:
+    for a in dict.fromkeys(phase_artifacts(feat, pid) + list(extra_artifacts)):
+        path = artifact_path(root, a)
         if a.endswith("/"):
             continue
-        if not os.path.exists(os.path.join(root, a)):
+        if not path.exists():
             fails.append(f"missing artifact {a}")
     if pid == "requirements":
-        req = read_text(os.path.join(root, docs_path(feat, "02-requirements/requirements.md"))) or ""
+        req = read_artifact_text(root, docs_path(feat, "02-requirements/requirements.md")) or ""
         if not ids_in(req, "US"):
             fails.append("requirements.md has no user stories (US-n)")
         if not ids_in(req, "AC"):
             fails.append("requirements.md has no acceptance criteria (AC-n.m)")
-    if feat.get("type") == "adopt" and pid == "design":
-        for rel in (LIVING_SPEC, SYSTEM_ARCHITECTURE):
-            if not os.path.exists(os.path.join(root, rel)):
-                fails.append(f"adopt needs {rel} (run `spec init`, then fill it in)")
     for rel, pattern in PHASE_HEADING_CHECKS.get(pid, []):
-        text = read_text(os.path.join(root, docs_path(feat, rel)))
+        text = read_artifact_text(root, docs_path(feat, rel))
         if text is not None and not re.search(r"^#+.*(" + pattern + ")", text, re.I | re.M):
             fails.append(f"{docs_path(feat, rel)} has no section matching '{pattern}'")
     checks = PHASE_TRACE_CHECKS.get(pid)
@@ -849,7 +977,7 @@ def cmd_init(args):
             with open(claude_md, "w", encoding="utf-8") as f:
                 f.write(body)
 
-    save(base, state)
+    write_state_locked(base, state)
     first = lane(feat)[0]
     print(f"Initialized Agentic SDLC project '{args.name}' in {base}")
     print(f"State: {state_path(base)}")
@@ -871,7 +999,7 @@ def cmd_feature(args):
             die(f"Unknown feature '{args.name}'. Features: {', '.join(state['features'])}")
         state["active_feature"] = args.name
         log(state, "feature_switched", feature=args.name)
-        save(root, state)
+        write_state_locked(root, state)
         print(f"Active feature: {args.name}")
         return
     # new
@@ -885,7 +1013,7 @@ def cmd_feature(args):
     state["active_feature"] = slug
     log(state, "feature_created", feature=slug, note=f"{args.name} ({args.type})")
     create_folders(root, feat)
-    save(root, state)
+    write_state_locked(root, state)
     print(f"Created {args.type} '{args.name}' ({slug}); it is now the active feature.")
     print(f"Phases: {', '.join(lane(feat))}. Docs: {feat['docs_root']}/")
 
@@ -1017,7 +1145,9 @@ def cmd_set_status(args):
     ph = feat["phases"][args.phase]
     if ph["status"] == "approved":
         die(f"'{args.phase}' is already approved. Use `reopen` if it needs changes.")
-    artifacts = [a.replace("\\", "/") for a in (args.artifact or [])]
+    declared = [a.replace("\\", "/") for a in (args.artifact or [])]
+    artifacts = list(dict.fromkeys(ph["artifacts"] + declared))
+    overridden_issue = None
     if args.status == "in_review":
         fails = exit_check_failures(root, feat, args.phase, artifacts)
         if fails and not args.force_reason:
@@ -1029,19 +1159,23 @@ def cmd_set_status(args):
             ph["open_issues"].append({"id": iid, "raised": today(), "resolved": False,
                                       "text": f"Submitted despite failed exit checks ({args.force_reason}): "
                                               + "; ".join(fails)})
-            print(f"WARNING: exit checks overridden; recorded {iid} for the approver.", file=sys.stderr)
+            overridden_issue = iid
+        artifacts = list(dict.fromkeys(phase_artifacts(feat, args.phase) + artifacts))
+        ph["submitted_artifact_hashes"] = {a: hash_path(root, a) for a in artifacts}
+    else:
+        ph.pop("submitted_artifact_hashes", None)
+    ph["status"] = args.status
+    ph["artifacts"] = artifacts
+    log(state, f"status_{args.status}", feature=slug, phase=args.phase, skill=args.skill)
+    write_state_locked(root, state)
+    print(f"{p['title']} -> {args.status}")
+    if args.status == "in_review":
+        if overridden_issue:
+            print(f"WARNING: exit checks overridden; recorded {overridden_issue} for the approver.", file=sys.stderr)
         if open_issues(ph):
             ids = ", ".join(i["id"] for i in open_issues(ph))
             print(f"WARNING: '{args.phase}' goes to review with open issues: {ids}. "
                   "The approver must decide them.", file=sys.stderr)
-    ph["status"] = args.status
-    for a in artifacts:
-        if a not in ph["artifacts"]:
-            ph["artifacts"].append(a)
-    log(state, f"status_{args.status}", feature=slug, phase=args.phase, skill=args.skill)
-    save(root, state)
-    print(f"{p['title']} -> {args.status}")
-    if args.status == "in_review":
         approver = state["approvers"].get(p["approver_role"])
         print(f"Gate: {p['gate']}")
         print(f"Approver: {approver}. Approve with: /sdlc-core:approve {args.phase}")
@@ -1066,9 +1200,15 @@ def cmd_approve(args):
         die(f"'{args.phase}' still has open issues ({ids}). Resolve them first, "
             "or pass --accept-open-issues to approve anyway.")
     via = require_human(root, "approve", args.phase, f"approval of '{args.phase}'")
-    paths = ph["artifacts"] or [a for a in phase_artifacts(feat, args.phase)
-                                if os.path.exists(os.path.join(root, a))]
-    ph["artifact_hashes"] = {a: hash_path(os.path.join(root, a)) for a in paths}
+    submitted = ph.get("submitted_artifact_hashes")
+    if submitted is None:
+        die(f"'{args.phase}' has no submission snapshot. Resubmit the phase for review before approving.")
+    changed = changed_artifacts(root, submitted)
+    if changed:
+        die(f"'{args.phase}' artifacts changed since submission or failed the project boundary check:\n  - "
+            + "\n  - ".join(changed)
+            + "\nResubmit the phase for review before approving.")
+    ph["artifact_hashes"] = submitted
     ph["status"] = "approved"
     ph["approved_by"] = args.by.strip()
     ph["approved_on"] = today()
@@ -1109,7 +1249,7 @@ def cmd_reopen(args):
             invalidated.append(pid)
     log(state, "reopened", feature=slug, phase=args.phase, by=args.by, note=args.reason,
         invalidated=invalidated or None)
-    save(root, state)
+    write_state_locked(root, state)
     print(f"{p['title']} REOPENED ({iid}): {args.reason}")
     if invalidated:
         print(f"Needs revalidation after the fix: {', '.join(invalidated)}.")
@@ -1125,7 +1265,7 @@ def cmd_issue(args):
         iid = new_issue_id(args.phase, ph)
         ph["open_issues"].append({"id": iid, "text": args.text, "raised": today(), "resolved": False})
         log(state, "issue_added", feature=slug, phase=args.phase, note=f"{iid}: {args.text}")
-        print(f"Added {iid} to {args.phase}: {args.text}")
+        message = f"Added {iid} to {args.phase}: {args.text}"
     else:
         for i in ph["open_issues"]:
             if i["id"] == args.text:
@@ -1134,11 +1274,12 @@ def cmd_issue(args):
                 i["resolved_on"] = today()
                 log(state, "issue_resolved", feature=slug, phase=args.phase,
                     note=f"{i['id']}: {args.note or ''}")
-                print(f"Resolved {i['id']}: {args.note or ''}")
+                message = f"Resolved {i['id']}: {args.note or ''}"
                 break
         else:
             die(f"No issue '{args.text}' in phase {args.phase}.")
-    save(root, state)
+    write_state_locked(root, state)
+    print(message)
 
 
 def cmd_verify(args):
@@ -1279,7 +1420,7 @@ def cmd_record(args):
     root, state = load()
     slug, _ = get_feature(state, args.feature)
     log(state, args.event, feature=slug, note=args.note, ref=args.ref)
-    save(root, state)
+    write_state_locked(root, state)
     print(f"Recorded {args.event} for '{slug}'" + (f": {args.note}" if args.note else ""))
 
 
@@ -1484,7 +1625,21 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if not hasattr(args, "feature"):
         args.feature = None
-    args.fn(args)
+    try:
+        if args.cmd == "init":
+            root = os.path.abspath(args.dir or os.getcwd())
+            os.makedirs(os.path.join(root, STATE_DIR), exist_ok=True)
+            with project_lock(root):
+                args.fn(args)
+        elif args.cmd in ("set-status", "reopen", "issue", "record") or (
+            args.cmd == "feature" and args.action != "list"
+        ):
+            with project_lock(require_project_root()):
+                args.fn(args)
+        else:
+            args.fn(args)
+    except (ArtifactBoundaryError, StateConflict, OSError) as exc:
+        die(str(exc))
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ Below, `SDLC` means `sh "${CLAUDE_PLUGIN_ROOT}/scripts/run_py.sh" "${CLAUDE_PLUG
    SDLC approve <phase> --by "<Name>" [--feature <slug>] [--note "<note>"] [--accept-open-issues]
    ```
    Only add `--accept-open-issues` if the user explicitly said to approve despite the open issues.
+   - If the script says the submitted artifacts changed or there is no submission snapshot, tell the user why approval was refused. Return to the conductor to resubmit the artifacts for review, then ask the human for a fresh approval.
    - If the script says the approval "must be requested by a human", the token is missing or expired (more than 30 minutes since the user typed the command). Ask the user to type `/sdlc-core:approve <phase>` again, or to run the command above themselves in a terminal, where it asks them to confirm. Do not try another way around it.
 
 6. Report the result in one line and say what the next phase is. Do **not** start the next phase automatically. The user runs `/sdlc-core:next` when ready.

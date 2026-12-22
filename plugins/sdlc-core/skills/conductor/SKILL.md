@@ -28,7 +28,7 @@ Commands act on the **active feature** unless you pass `--feature <slug>`. `SDLC
    - **Living spec.** `living_spec` says how this work type treats `docs/system/spec.md`, the project's description of current behaviour. If `mode` is not `none` and `exists` is true, read the capabilities your work touches and pass them to the phase skills as context: the change must stay consistent with them or say what it changes. If `exists` is false for an `enhancement`, `bugfix` or `hotfix`, tell the user they can run `/sdlc-core:adopt` to create a baseline first, and carry on if they prefer.
 
 2. **Branch on status:**
-   - `in_review`: **stop.** Tell the user the artifact is waiting for review, name the approver and the gate, and tell them to run `/sdlc-core:approve <phase>` when satisfied, or give feedback to revise it. Do nothing else.
+   - `in_review`: **stop** unless the human asks for revisions or resubmission. Tell the user the artifact is waiting for review, name the approver and the gate, and tell them to run `/sdlc-core:approve <phase>` when satisfied, or give feedback to revise it. If the human requests revisions or resubmission, review the current artifacts, return to step 3 and submit them again before requesting approval.
    - `reopened`: show the open issues. Ask the human for the decisions you need, update the artifact, resolve each issue (`SDLC issue resolve <phase> <id> --note "<decision>"`), then continue at step 3.
    - `needs_revalidation`: an upstream phase changed after this one was approved. Diff the updated inputs against what this artifact assumed, update the artifact if needed, and note in it what changed or "revalidated, no change". Then continue at step 6.
    - `not_started` or `draft`: continue at step 3.
