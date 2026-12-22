@@ -225,12 +225,25 @@ class ArtifactBoundaries(ProjectCase):
         target = os.path.join(self.dir, "..", os.path.basename(self.dir) + "-unused")
         try:
             os.symlink(target, os.path.join(directory, "linked"), target_is_directory=True)
-        except (NotImplementedError, OSError):
+        except (NotImplementedError, OSError) as exc:
+            if os.environ.get("SDLC_REQUIRE_DIRECTORY_LINK_TEST") == "true":
+                self.fail(f"The Windows Python 3.9 CI job must run the directory-link check: {exc}")
             self.skipTest("Creating directory links is unavailable")
         with patch("builtins.open") as read:
             with self.assertRaises(sdlc_state.ArtifactBoundaryError):
                 sdlc_state.hash_path(self.dir, "docs/evidence/")
             read.assert_not_called()
+
+    def test_missing_in_project_link_descendant_remains_missing(self):
+        link = os.path.join(self.dir, "docs", "linked")
+        target = os.path.join(self.dir, "docs", "absent")
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except (NotImplementedError, OSError) as exc:
+            if os.environ.get("SDLC_REQUIRE_DIRECTORY_LINK_TEST") == "true":
+                self.fail(f"The Windows Python 3.9 CI job must run the directory-link check: {exc}")
+            self.skipTest("Creating directory links is unavailable")
+        self.assertEqual(sdlc_state.hash_path(self.dir, "docs/linked/child.md"), "missing")
 
     def test_directory_validates_child_before_walk_advances(self):
         directory = os.path.join(self.dir, "docs", "evidence")

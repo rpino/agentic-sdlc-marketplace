@@ -6,6 +6,7 @@ Plugin versions live in each `plugins/<plugin>/.claude-plugin/plugin.json`. The 
 
 ## [Unreleased]
 
+- **Restore Python 3.9 CI.** Resolve Windows directory links with missing targets before validating artifact paths. Use Ubuntu 24.04 for the Python 3.9 job.
 - **Concurrent state updates preserve history.** Local CLI writes use a project lock and a state revision. Approval and settings confirmations do not hold the lock while waiting, and outdated decisions must be reviewed again.
 - **Artifact reads stay inside the project.** Submission, approval, traceability checks and stale verification validate artifact paths before reading contents. Out-of-project paths cannot be accepted through submission exceptions.
 - **Approval checks the submitted revision.** Edited, removed, or newly present review artifacts require resubmission before approval. Pending reviews from older versions need one fresh submission. Existing approvals remain valid under the existing verification rules.

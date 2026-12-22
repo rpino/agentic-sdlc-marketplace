@@ -598,6 +598,34 @@ def reserved_windows_name(part):
     return PureWindowsPath(part).is_reserved()
 
 
+def resolve_windows_artifact(path):
+    """Resolve links explicitly when an older Windows resolver stops at a missing target."""
+    missing = []
+    followed = set()
+    while True:
+        try:
+            return path.resolve(strict=True).joinpath(*reversed(missing))
+        except (FileNotFoundError, NotADirectoryError):
+            try:
+                target = str(path.readlink())
+            except (FileNotFoundError, NotADirectoryError):
+                if path.parent == path:
+                    raise
+                missing.append(path.name)
+                path = path.parent
+                continue
+            if path in followed:
+                raise RuntimeError("Artifact link loop")
+            followed.add(path)
+            # Windows readlink can return an extended-length drive or UNC path.
+            extended = "\\\\?\\"
+            if target.startswith(extended + "UNC\\"):
+                target = "\\\\" + target[len(extended) + 4:]
+            elif target.startswith(extended) and target[len(extended) + 1:len(extended) + 3] == ":\\":
+                target = target[len(extended):]
+            path = Path(os.path.normpath(path.parent / target))
+
+
 def artifact_path(root, rel):
     normalized = rel.replace("\\", "/")
     parts = normalized.split("/")
@@ -611,7 +639,8 @@ def artifact_path(root, rel):
         raise ArtifactBoundaryError(message)
     try:
         base = Path(root).resolve()
-        target = (base / normalized).resolve()
+        path = base / normalized
+        target = resolve_windows_artifact(path) if os.name == "nt" else path.resolve()
         target.relative_to(base)
     except (OSError, RuntimeError, ValueError):
         raise ArtifactBoundaryError(message) from None
